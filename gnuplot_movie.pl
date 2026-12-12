@@ -172,14 +172,16 @@ while(-e "${e}/$ARGV[1].$a") {
         exit;
     }
 
-    # Wait for one of the forked jobs to finish
-    if($queue) {
+    # Move to the next free slot. Once every slot has a job, wait for one of
+    # the forked jobs to finish and reuse its slot.
+    if(!$queue && $P<$nodes) {
+        $P++;
+    } else {
+        $queue=1;
         $piddone=wait;$P=1;
         $P++ while $piddone!=$pid[$P] && $P<=$nodes;
         die "PID return error!\n" if $P>$nodes;
-    } else {
-        $P++;$queue=1 if $P>=$nodes;
-    };
+    }
 
     $a+=$da;
 }
