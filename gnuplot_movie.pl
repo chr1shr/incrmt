@@ -108,7 +108,8 @@ while(<A>) {
 }
 close A;
 
-# Loop over the available frames
+# Build the Gnuplot commands for every frame to render
+@scripts=();
 while(-e "${e}/$ARGV[1].$a") {
 
     # Terminate if the specified frame limit has been reached
@@ -119,8 +120,9 @@ while(-e "${e}/$ARGV[1].$a") {
     $of="$odir\/fr$za";
     $tfile="$e\/trace.$a";
 
-    # Skip existing file if -d option is in use
-    if($opt_d && -e $of && -M "@ARGV[0].$a" > -M $of) {
+    # Skip the frame if -d is in use and its image is newer than the field
+    # file. (-M gives a file's age, so the field file must be the older.)
+    if($opt_d && -e "$of.png" && -M "$e/$ARGV[1].$a" > -M "$of.png") {
         print "$a (skipped)\n";
         $a+=$da;
         next;
@@ -137,57 +139,45 @@ while(-e "${e}/$ARGV[1].$a") {
         $yfield="<$cmd $e/Y.$a - r -5 0.05 201";
     }
 
-    # Create temporary Gnuplot file
-    print "Frame $a (thread $P)\n";
-
-    # Make a fork to create the graph
-    if(($pid[$P]=fork)==0) {
-        $_=$gp;
-
-        # File substitutions for tracers
-        s/TRACERS/$tfile/ if $opt_t;
-
-        # File substitutions for timing information
-        if($header) {
-            $ti=$t_s+($t_e-$t_s)*$a/$frn;
-            $tif=sprintf "%.2f",$ti;
-            s/TIME/$tif/;
-        }
-
-        # File substitutions for undeformed fields
-        if($opt_u) {
-            s/XFIELD/$xfield/;
-            s/YFIELD/$yfield/;
-        }
-
-        # General file substitutions
-        s/INFILE/$infile/;
-        s/LEVELSET/$lset/;
-        s/OUTFILE/$of/;
-
-        # Send the plotting commands to Gnuplot
-        open B,"|gnuplot -d";
-        print B;
-        close B;
-        exit;
+    # Make the substitutions for this frame. The reset command clears the
+    # settings left by the previous frame in the same Gnuplot session (but
+    # not the terminal or output).
+    $_=$gp;
+    s/TRACERS/$tfile/ if $opt_t;
+    if($header) {
+        $ti=$t_s+($t_e-$t_s)*$a/$frn;
+        $tif=sprintf "%.2f",$ti;
+        s/TIME/$tif/;
     }
-
-    # Move to the next free slot. Once every slot has a job, wait for one of
-    # the forked jobs to finish and reuse its slot.
-    if(!$queue && $P<$nodes) {
-        $P++;
-    } else {
-        $queue=1;
-        $piddone=wait;$P=1;
-        $P++ while $piddone!=$pid[$P] && $P<=$nodes;
-        die "PID return error!\n" if $P>$nodes;
+    if($opt_u) {
+        s/XFIELD/$xfield/;
+        s/YFIELD/$yfield/;
     }
-
+    s/INFILE/$infile/;
+    s/LEVELSET/$lset/;
+    s/OUTFILE/$of/;
+    push @scripts,[$a,"reset\n".$_];
     $a+=$da;
 }
 
-# Wait for all the remaining forked jobs to finish
-wait foreach 1..($queue?$nodes:$P-1);
+# Start one worker per process. Each runs a single Gnuplot session and renders
+# every nodes-th frame, so Gnuplot starts once per worker rather than once per
+# frame.
+$nodes=@scripts if $nodes>@scripts;
+for $P (1..$nodes) {
+    if(fork==0) {
+        open B,"|gnuplot -d" or die "Can't start Gnuplot\n";
+        for($k=$P-1;$k<@scripts;$k+=$nodes) {
+            print "Frame $scripts[$k][0] (thread $P)\n";
+            print B $scripts[$k][1];
+        }
+        close B;
+        exit;
+    }
+}
+
+# Wait for all the workers to finish
+wait foreach 1..$nodes;
 
 # Additional code to automatically make a movie
 unless($opt_w) {
