@@ -1,6 +1,9 @@
 #!/usr/bin/perl
 use Getopt::Std;
-getopts("dhj:ln:p:tuw");
+use FindBin;
+use lib "$FindBin::Bin/../utils-gp";
+use GpMovie;
+getopts("hj:ln:p:tuw");
 $gpm="../utils-gp/gpm_process";
 $gpc="../utils-gp/make_contour";
 $gpp="../utils-gp/gpp_info";
@@ -9,7 +12,6 @@ $gpp="../utils-gp/gpp_info";
 if ($opt_h) {
     print "Usage: ./gnuplot_movie.pl {<options>} <filename> <suffix> {<z_min> <z_max>}\n";
     print "\nOptions:\n";
-    print "-d           (Don't duplicate frames that already exist)\n";
     print "-h           (Print this information)\n";
     print "-j <n>       (Render every n frames)\n";
     print "-l           (Clean the grid up before rendering)\n";
@@ -23,28 +25,9 @@ if ($opt_h) {
 
 die "Need either two or four arguments" unless $#ARGV==1 || $#ARGV==3;
 
-# Determine the number of physical cores
-if(!defined $opt_p) {
-    $uname=`uname`;
-    if($uname=~/Linux/) {
-        $nodes=`lscpu -p | egrep -v '^#' | sort -u -t, -k 2,4 | wc -l`;
-        chomp $nodes;
-    } elsif($uname=~/Darwin/) {
-        $nodes=`sysctl -n hw.physicalcpu_max`;
-        chomp $nodes;
-    } else {
-        $nodes=4;
-    }
-} else {
-    $nodes=$opt_p;
-}
-
 # Make output directory
-$e=@ARGV[0];
-$ebase=$e;
-$ebase=~s/\.odr$// or die "Filename should end in '.odr'\n";
-$odir=$ebase.".frames";
-mkdir $odir unless -e $odir;
+$e=$ARGV[0];
+($ebase,$odir)=GpMovie::frames_dir($e);
 
 # Set color range
 if($#ARGV==3) {
@@ -53,18 +36,21 @@ if($#ARGV==3) {
     $cb="[*:*]";
 }
 
-$P=1;$a=0;$k=0;$da=$opt_j?$opt_j:1;
-
 # Choose palette based on the field type
 %pals=qw(w psy   p pag   rho byp   ds gab   dp gab   J lil   div lil);
 $pal=defined $pals{$ARGV[1]}?$pals{$ARGV[1]}:"paw";
 $set_pal=`$gpp gnu $pal`;
 
-# Open header file if available
+# Open header file if available. It has a line "<start time> <end time>
+# <frames>" for each run of the simulation, including any restarts.
 if(-e "${e}/header") {
     open A,"${e}/header" or die "Error reading header\n";
-    $_=<A>;
-    ($t_s,$t_e,$frn)=split;
+    $f0=0;
+    while(<A>) {
+        @seg=split;
+        push @segs,[$f0,@seg];
+        $f0+=$seg[2];
+    }
     close A;
     $header=1;
 }
@@ -80,73 +66,63 @@ if($ridx) {
 $sim_type="piston" if $sim_type=~/^piston_G/;
 $sim_type="flag" if $sim_type=~/^f._/;
 $sim_type="sediment" if $sim_type=~/^sed.*_/;
-open A,"gp_headers/$sim_type.gnuplot" or open A,"gp_headers/default.gnuplot" or die "Can't find gnuplot header";
+$gh="gp_headers/$sim_type.gnuplot";
+$gh="gp_headers/default.gnuplot" unless -e $gh;
 
 # Check for case of no phi field
 $no_phi=1 unless -e "${e}/phi.0";
 
-# Read the header file, skipping and altering lines as necessary
-$gp="";
-while(<A>) {
+# Read the Gnuplot header, keeping the tagged lines for the options in use,
+# and make the substitutions that are the same for every frame
+$gp=GpMovie::read_header($gh,HEA=>$header,TRA=>$opt_t,UND=>$opt_u);
+$gp=join "",grep {!($no_phi && /LEVELSET/)} split /^/,$gp;
+$gp=~s/SET_PALETTE/$set_pal/;
+$gp=~s/CBRANGE/$cb/;
 
-    # Palette and color bar substitution
-    s/SET_PALETTE/$set_pal/;
-    s/CBRANGE/$cb/;
-
-    # Header substitution
-    if($header) {s/^HEA://;} else {next if /^HEA:/;}
-
-    # Tracer substitution
-    if($opt_t) {s/^TRA://;} else {next if m/^TRA:/;}
-
-    # Undeformed field substitution
-    if($opt_u) {s/^UND://;} else {next if m/^UND:/;}
-
-    # Phi field substitution
-    next if $no_phi && m/LEVELSET/;
-    $gp.=$_;
+# Returns the simulation time of frame $a, using the header segment that
+# contains it
+sub frame_time {
+    my $a=shift;
+    my $s=$segs[0];
+    for(@segs) {$s=$_ if $a>=$$_[0];}
+    return $$s[1]+($$s[2]-$$s[1])*($a-$$s[0])/$$s[3];
 }
-close A;
 
-# Build the Gnuplot commands for every frame to render
-@scripts=();
-while(-e "${e}/$ARGV[1].$a") {
+# Returns the files that frame $a reads, the field file first
+sub frame_files {
+    my $a=shift;
+    my @f=("$e/$ARGV[1].$a");
+    push @f,"$e/phi.$a" unless $no_phi;
+    push @f,"$e/X.$a","$e/Y.$a" if $opt_u;
+    push @f,"$e/trace.$a" if $opt_t;
+    return @f;
+}
 
-    # Terminate if the specified frame limit has been reached
-    last if defined $opt_n && $a>$opt_n;
+# Returns the Gnuplot commands for frame $a
+sub frame_script {
+    my $a=shift;
 
     # Prepare output and tracer filenames
-    $za=sprintf "_%04d",$a;
-    $of="$odir\/fr$za";
-    $tfile="$e\/trace.$a";
-
-    # Skip the frame if -d is in use and its image is newer than the field
-    # file. (-M gives a file's age, so the field file must be the older.)
-    if($opt_d && -e "$of.png" && -M "$e/$ARGV[1].$a" > -M "$of.png") {
-        print "$a (skipped)\n";
-        $a+=$da;
-        next;
-    }
+    my $of=sprintf "%s/fr_%04d",$odir,$a;
+    my $tfile="$e\/trace.$a";
 
     # Clean up field if requested
-    $lset="<$gpc $e/phi.$a - 0";
-    $infile=$opt_l?"<$gpm -c $e/phi.$a $e/$ARGV[1].$a -":"$e/$ARGV[1].$a";
+    my $lset="<$gpc $e/phi.$a - 0";
+    my $infile=$opt_l?"<$gpm -c $e/phi.$a $e/$ARGV[1].$a -":"$e/$ARGV[1].$a";
 
     # Call the utility to clean up the undeformed fields if they are in use
+    my ($xfield,$yfield);
     if($opt_u) {
-        $cmd=$no_phi?"$gpc":"$gpc -p $e/phi.$a";
+        my $cmd=$no_phi?"$gpc":"$gpc -p $e/phi.$a";
         $xfield="<$cmd $e/X.$a - r -5 0.05 201";
         $yfield="<$cmd $e/Y.$a - r -5 0.05 201";
     }
 
-    # Make the substitutions for this frame. The reset command clears the
-    # settings left by the previous frame in the same Gnuplot session (but
-    # not the terminal or output).
-    $_=$gp;
+    # Make the substitutions for this frame
+    local $_=$gp;
     s/TRACERS/$tfile/ if $opt_t;
     if($header) {
-        $ti=$t_s+($t_e-$t_s)*$a/$frn;
-        $tif=sprintf "%.2f",$ti;
+        my $tif=sprintf "%.2f",frame_time($a);
         s/TIME/$tif/;
     }
     if($opt_u) {
@@ -156,35 +132,12 @@ while(-e "${e}/$ARGV[1].$a") {
     s/INFILE/$infile/;
     s/LEVELSET/$lset/;
     s/OUTFILE/$of/;
-    push @scripts,[$a,"reset\n".$_];
-    $a+=$da;
+    return $_;
 }
 
-# Start one worker per process. Each runs a single Gnuplot session and renders
-# every nodes-th frame, so Gnuplot starts once per worker rather than once per
-# frame.
-$nodes=@scripts if $nodes>@scripts;
-for $P (1..$nodes) {
-    if(fork==0) {
-        open B,"|gnuplot -d" or die "Can't start Gnuplot\n";
-        for($k=$P-1;$k<@scripts;$k+=$nodes) {
-            print "Frame $scripts[$k][0] (thread $P)\n";
-            print B $scripts[$k][1];
-        }
-        close B;
-        exit;
-    }
-}
-
-# Wait for all the workers to finish
-wait foreach 1..$nodes;
+# Render the frames in parallel
+GpMovie::render(files=>\&frame_files,gnuplot=>\&frame_script,workers=>$opt_p,
+                step=>$opt_j,last=>$opt_n);
 
 # Additional code to automatically make a movie
-unless($opt_w) {
-    $mf=$ebase."_".$ARGV[1];
-    unlink "$mf.mov";
-    system "ffmpeg -framerate 30 -y -i $odir/fr_%4d.png -preset veryslow -c:v libx265 -crf 17 -pix_fmt yuv420p -tag:v hvc1 -movflags faststart $mf.mov";
-
-    # Delete the temporary output directory
-    system "rm -rf $odir";
-}
+GpMovie::make_movie($odir,"${ebase}_$ARGV[1].mov") unless $opt_w;
