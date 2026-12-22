@@ -1,12 +1,12 @@
 #!/usr/bin/perl
 use Getopt::Std;
 use FindBin;
-use lib "$FindBin::Bin/../utils-gp";
+use lib "$FindBin::Bin/../utils-gp/perl";
 use GpMovie;
 getopts("hj:ln:p:tuw");
-$gpm="../utils-gp/gpm_process";
-$gpc="../utils-gp/make_contour";
-$gpp="../utils-gp/gpp_info";
+$gpm="../utils-gp/bin/gpm_process";
+$gpc="../utils-gp/bin/make_contour";
+$gpp="../utils-gp/bin/gpp_info";
 
 # Print help information if requested
 if ($opt_h) {
