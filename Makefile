@@ -1,7 +1,7 @@
 # Load the common configuration file
 include ../config.mk
 
-iflags=-I../tgmg -I../utils-gp/src -Ilevelset
+iflags=-I../tgmg/src -I../utils-gp/src -Ilevelset
 lflags=-Llevelset -L../utils-gp/src -L.
 
 objs=common.o fluid_2d.o fluid_2d_io.o mgs_common.o mgs_mac.o mgs_fem.o \
